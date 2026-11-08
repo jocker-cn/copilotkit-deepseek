@@ -1,6 +1,7 @@
 package com.copilotkit.be.protocol;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
 
 import java.util.Map;
 
@@ -45,6 +46,15 @@ public record ServerMessage(Boolean isCompleted, String event, Message message, 
 
     public static ServerMessage toolResult(String id, String name, String content) {
         return new ServerMessage(false, "tool_result", new Message(id, content, name, null), null);
+    }
+
+    public static ServerMessage mcpApp(String id, String name, String resourceUri,
+                                       JsonNode toolInput, JsonNode result) {
+        return new ServerMessage(false, "mcp_app", new Message(id, null, name, Map.of(
+                "resourceUri", resourceUri,
+                "toolInput", toolInput,
+                "result", result
+        )), null);
     }
 
     public static ServerMessage completed() {

@@ -158,3 +158,30 @@ Tool calls use:
   }
 }
 ```
+
+## MCP Apps 工具
+
+先在独立的 `mcp-component-server` 项目中运行 `npm run build` 和 `npm start`。启动 BE 时将 `COPILOT_MCP_URL` 设为 `http://127.0.0.1:3001/mcp`。未配置时聊天服务继续使用现有工具。
+
+BE 在 SSE 和 WebSocket 聊天中发现 MCP 工具并在服务端执行。工具结果通过 `tool_result` 发送。工具关联了 UI 资源且执行成功时，还会发送一条自定义事件：
+
+```json
+{
+  "isCompleted": false,
+  "event": "mcp_app",
+  "message": {
+    "id": "call-1",
+    "name": "get_server_time",
+    "arguments": {
+      "resourceUri": "ui://clock/index.html",
+      "toolInput": {},
+      "result": {
+        "content": [{"type": "text", "text": "2026-11-08T09:00:00.000Z"}],
+        "structuredContent": {"time": "2026-11-08T09:00:00.000Z"}
+      }
+    }
+  }
+}
+```
+
+App 的 HTML 由独立服务的 MCP `resources/read` 提供。

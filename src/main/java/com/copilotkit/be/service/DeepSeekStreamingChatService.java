@@ -6,12 +6,15 @@ import com.copilotkit.be.protocol.ChatStreamRequest;
 import com.copilotkit.be.protocol.ServerMessage;
 import com.copilotkit.be.protocol.UiToolDefinition;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.MappingIterator;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.spec.McpSchema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -60,6 +63,8 @@ public class DeepSeekStreamingChatService {
     private final boolean debugEnabled;
     private final String model;
     private final boolean demoToolEnabled;
+    @Value("${copilot.mcp.url:}")
+    private String mcpUrl = "";
     private static final String DEMO_TOOL = "demo_calculate_sum";
     private static final int MAX_MODEL_REQUESTS = 3;
     private final AtomicInteger activeStreams = new AtomicInteger();
@@ -112,7 +117,7 @@ public class DeepSeekStreamingChatService {
         StringBuilder allAnswers = new StringBuilder();
         List<Map<String, Object>> historyCalls = new ArrayList<>();
 
-        try {
+        try (McpSyncClient mcp = McpAppTools.connect(mcpUrl)) {
             log.info("[CopilotTrace] Loading chat history. traceId={}, threadId={}", traceId, request.threadId());
             List<ChatHistoryMessage> recentMessages = chatHistoryService.getRecentMessages(request.threadId());
             chatHistoryService.append(request.threadId(), ChatHistoryMessage.user(request.message()));
@@ -130,6 +135,7 @@ public class DeepSeekStreamingChatService {
                 ((ArrayNode) body.get("messages")).add(createMessage("system",
                         "计算数字之和时使用 demo_calculate_sum 工具，收到工具结果后再回答，不要编造工具结果。"));
             }
+            Map<String, McpSchema.Tool> mcpTools = addMcpTools(body, mcp);
             for (int round = 0; round < MAX_MODEL_REQUESTS; round++) {
                 String assistantMessageId = responseId + "-" + round;
                 String reasoningMessageId = assistantMessageId + "-reasoning";
@@ -182,15 +188,25 @@ public class DeepSeekStreamingChatService {
                 allReasoning.append(reasoningContent);
                 allAnswers.append(assistantContent);
                 historyCalls.addAll(toHistoryToolCalls(streamingToolCalls, request));
-                emitToolCalls(sink, streamingToolCalls, request);
-                if (demo && !streamingToolCalls.isEmpty()) {
-                    if (round == MAX_MODEL_REQUESTS - 1) throw new IllegalStateException("Demo tool model-request limit reached (3).");
+                emitToolCalls(sink, streamingToolCalls, mcpTools);
+                boolean calledMcp = streamingToolCalls.values().stream()
+                        .anyMatch(call -> call.name != null && mcpTools.containsKey(call.name));
+                if ((demo || calledMcp) && !streamingToolCalls.isEmpty()) {
+                    boolean hasFrontendCalls = !demo && streamingToolCalls.values().stream()
+                            .anyMatch(call -> call.name == null || !mcpTools.containsKey(call.name));
+                    if (!hasFrontendCalls && round == MAX_MODEL_REQUESTS - 1) {
+                        String type = calledMcp ? "MCP" : "Demo";
+                        throw new IllegalStateException(type + " tool model-request limit reached (3).");
+                    }
                     ArrayNode messages = (ArrayNode) body.get("messages");
                     ObjectNode assistant = createMessage("assistant", assistantContent.toString());
                     assistant.put("reasoning_content", reasoningContent.toString());
                     ArrayNode calls = objectMapper.createArrayNode();
                     for (StreamingToolCall call : streamingToolCalls.values()) {
-                        if (!DEMO_TOOL.equals(call.name)) throw new IllegalArgumentException("Unsupported demo tool: " + call.name);
+                        if (!demo && (call.name == null || !mcpTools.containsKey(call.name))) continue;
+                        if (demo && !DEMO_TOOL.equals(call.name) && (call.name == null || !mcpTools.containsKey(call.name))) {
+                            throw new IllegalArgumentException("Unsupported demo tool: " + call.name);
+                        }
                         if (call.id == null || call.id.isBlank()) throw new IllegalArgumentException("Missing tool_call id.");
                         ObjectNode function = objectMapper.createObjectNode();
                         function.put("name", call.name);
@@ -204,15 +220,22 @@ public class DeepSeekStreamingChatService {
                     assistant.set("tool_calls", calls);
                     messages.add(assistant);
                     for (StreamingToolCall call : streamingToolCalls.values()) {
+                        McpSchema.Tool mcpTool = call.name == null ? null : mcpTools.get(call.name);
+                        if (mcpTool == null && !demo) continue;
                         JsonNode arguments = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                                 .readTree(call.arguments.toString());
-                        String result = writeJson(calculateDemoSum(arguments));
-                        sink.send(ServerMessage.toolResult(call.id, call.name, result));
+                        String result;
+                        if (mcpTool != null) {
+                            result = callMcpTool(sink, mcp, mcpTool, call.id, arguments);
+                        } else {
+                            result = writeJson(calculateDemoSum(arguments));
+                            sink.send(ServerMessage.toolResult(call.id, call.name, result));
+                        }
                         ObjectNode tool = createMessage("tool", result);
                         tool.put("tool_call_id", call.id);
                         messages.add(tool);
                     }
-                    continue;
+                    if (!hasFrontendCalls) continue;
                 }
                 sink.send(ServerMessage.completed());
                 log.info("[CopilotTrace] completed sent. traceId={}, threadId={}, reasoningChars={}, answerChars={}, toolCallCount={}, totalElapsedMs={}",
@@ -325,6 +348,56 @@ public class DeepSeekStreamingChatService {
             tools.add(tool);
         }
         return tools;
+    }
+
+    private Map<String, McpSchema.Tool> addMcpTools(ObjectNode body, McpSyncClient mcp) throws IOException {
+        if (mcp == null) return Map.of();
+
+        List<McpSchema.Tool> discovered;
+        try {
+            discovered = McpAppTools.listModelTools(mcp);
+        } catch (RuntimeException exception) {
+            log.warn("MCP tool discovery failed. Continuing without MCP tools.", exception);
+            return Map.of();
+        }
+
+        ArrayNode tools = body.withArray("tools");
+        Map<String, McpSchema.Tool> registered = new LinkedHashMap<>();
+        for (McpSchema.Tool tool : discovered) {
+            if (tools.valueStream().anyMatch(entry -> tool.name().equals(entry.path("function").path("name").asText()))) {
+                log.warn("Skipping MCP tool with a conflicting name: {}", tool.name());
+                continue;
+            }
+            ObjectNode function = tools.addObject().put("type", "function").putObject("function");
+            function.put("name", tool.name());
+            function.put("description", tool.description());
+            function.set("parameters", McpAppTools.toJsonObject(objectMapper, tool.inputSchema()));
+            registered.put(tool.name(), tool);
+        }
+        if (!registered.isEmpty()) {
+            body.put("tool_choice", "auto");
+        } else if (tools.isEmpty()) {
+            body.remove("tools");
+        }
+        return registered;
+    }
+
+    private String callMcpTool(ServerMessageSink sink, McpSyncClient mcp, McpSchema.Tool tool,
+                               String callId, JsonNode arguments) throws IOException {
+        if (!arguments.isObject()) throw new IllegalArgumentException("MCP tool arguments must be a JSON object.");
+        Map<String, Object> input = objectMapper.convertValue(arguments, new TypeReference<>() {});
+        var result = mcp.callTool(McpSchema.CallToolRequest.builder(tool.name()).arguments(input).build());
+        ObjectNode fullResult = McpAppTools.toJsonObject(objectMapper, result);
+        ObjectNode modelResult = fullResult.deepCopy();
+        modelResult.remove("_meta");
+        String content = writeJson(modelResult);
+        sink.send(ServerMessage.toolResult(callId, tool.name(), content));
+
+        String resourceUri = McpAppTools.resourceUri(tool);
+        if (resourceUri != null && !Boolean.TRUE.equals(result.isError())) {
+            sink.send(ServerMessage.mcpApp(callId, tool.name(), resourceUri, arguments, fullResult));
+        }
+        return content;
     }
 
     private ArrayNode createDemoTools() {
@@ -500,9 +573,11 @@ public class DeepSeekStreamingChatService {
         }
     }
 
-    private void emitToolCalls(ServerMessageSink sink, Map<Integer, StreamingToolCall> streamingToolCalls, ChatStreamRequest request) throws IOException {
+    private void emitToolCalls(ServerMessageSink sink, Map<Integer, StreamingToolCall> streamingToolCalls,
+                               Map<String, McpSchema.Tool> mcpTools) throws IOException {
         for (StreamingToolCall streamingToolCall : streamingToolCalls.values()) {
-            if (streamingToolCall.name == null || streamingToolCall.name.isBlank()) continue;
+            if (streamingToolCall.name == null || streamingToolCall.name.isBlank()
+                    || mcpTools.containsKey(streamingToolCall.name)) continue;
             for (Map<String, Object> arguments : streamingToolCall.parsedArgumentObjects()) {
                 if (debugEnabled) {
                     log.info("[CopilotDebug] LLM tool call arguments. name={}, rawArguments={}, parsedArguments={}",
