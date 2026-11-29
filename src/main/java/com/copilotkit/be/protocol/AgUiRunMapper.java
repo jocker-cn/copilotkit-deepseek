@@ -32,10 +32,13 @@ public class AgUiRunMapper {
     public ChatStreamRequest toChatStreamRequest(ClientRunRequest request) {
         JsonNode input = request.input();
         String threadId = input.path("threadId").asText("default");
-        String message = extractLatestUserMessage(input.path("messages"));
+        JsonNode userMessage = latestUserMessage(input.path("messages"));
+        String message = userMessage.isMissingNode() ? "" : extractContent(userMessage.path("content"));
         Map<String, Object> context = extractContext(input.path("context"));
         List<UiToolDefinition> tools = extractTools(input.path("tools"));
-        ChatStreamRequest chatStreamRequest = new ChatStreamRequest(threadId, message, context, tools);
+        String turnId = input.path("turnId").asText(userMessage.path("id").asText(null));
+        ChatStreamRequest chatStreamRequest = new ChatStreamRequest(threadId, message, context, tools,
+                input.path("runId").asText(null), turnId);
         if (debugEnabled) {
             log.info("[CopilotDebug] Parsed UI request for LLM: {}", writeDebugJson(chatStreamRequest));
         }
@@ -50,16 +53,16 @@ public class AgUiRunMapper {
         }
     }
 
-    private String extractLatestUserMessage(JsonNode messages) {
-        if (!messages.isArray()) return "";
+    private JsonNode latestUserMessage(JsonNode messages) {
+        if (!messages.isArray()) return objectMapper.missingNode();
 
         for (int i = messages.size() - 1; i >= 0; i--) {
             JsonNode message = messages.get(i);
             if (!"user".equals(message.path("role").asText())) continue;
-            return extractContent(message.path("content"));
+            return message;
         }
 
-        return "";
+        return objectMapper.missingNode();
     }
 
     private String extractContent(JsonNode content) {

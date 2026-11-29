@@ -95,7 +95,7 @@ public class DeepSeekStreamingChatService {
         String traceId = createTraceId();
         log.info("[CopilotTrace] Stream scheduled. traceId={}, transport=sse, threadId={}",
                 traceId, request.threadId());
-        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new SseServerMessageSink(emitter), traceId));
+        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new SseServerMessageSink(emitter, request, traceId), traceId));
         return emitter;
     }
 
@@ -103,7 +103,7 @@ public class DeepSeekStreamingChatService {
         String traceId = createTraceId();
         log.info("[CopilotTrace] Stream scheduled. traceId={}, transport=websocket, sessionId={}, threadId={}",
                 traceId, session.getId(), request.threadId());
-        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new WebSocketServerMessageSink(session), traceId));
+        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new WebSocketServerMessageSink(session, request, traceId), traceId));
     }
 
     private void streamOnCurrentThread(ChatStreamRequest request, ServerMessageSink sink, String traceId) {
@@ -188,7 +188,7 @@ public class DeepSeekStreamingChatService {
                 allReasoning.append(reasoningContent);
                 allAnswers.append(assistantContent);
                 historyCalls.addAll(toHistoryToolCalls(streamingToolCalls, request));
-                emitToolCalls(sink, streamingToolCalls, mcpTools);
+                emitToolCalls(sink, streamingToolCalls, mcpTools, demo);
                 boolean calledMcp = streamingToolCalls.values().stream()
                         .anyMatch(call -> call.name != null && mcpTools.containsKey(call.name));
                 if ((demo || calledMcp) && !streamingToolCalls.isEmpty()) {
@@ -222,15 +222,7 @@ public class DeepSeekStreamingChatService {
                     for (StreamingToolCall call : streamingToolCalls.values()) {
                         McpSchema.Tool mcpTool = call.name == null ? null : mcpTools.get(call.name);
                         if (mcpTool == null && !demo) continue;
-                        JsonNode arguments = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                                .readTree(call.arguments.toString());
-                        String result;
-                        if (mcpTool != null) {
-                            result = callMcpTool(sink, mcp, mcpTool, call.id, arguments);
-                        } else {
-                            result = writeJson(calculateDemoSum(arguments));
-                            sink.send(ServerMessage.toolResult(call.id, call.name, result));
-                        }
+                        String result = executeServerTool(sink, mcp, mcpTool, call);
                         ObjectNode tool = createMessage("tool", result);
                         tool.put("tool_call_id", call.id);
                         messages.add(tool);
@@ -382,19 +374,59 @@ public class DeepSeekStreamingChatService {
         return registered;
     }
 
+    private String executeServerTool(ServerMessageSink sink, McpSyncClient mcp, McpSchema.Tool mcpTool,
+                                     StreamingToolCall call) throws IOException {
+        String source = mcpTool == null ? "backend" : "mcp";
+        sink.send(ServerMessage.toolStarted(call.id, call.name, source));
+        JsonNode arguments;
+        try {
+            arguments = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(call.arguments.toString());
+            if (arguments == null || !arguments.isObject()) {
+                throw new IllegalArgumentException("Tool arguments must be a JSON object.");
+            }
+        } catch (RuntimeException | IOException exception) {
+            sink.send(ServerMessage.toolFailed(call.id, call.name, source, "Invalid tool arguments."));
+            throw exception;
+        }
+        if (mcpTool != null) return callMcpTool(sink, mcp, mcpTool, call.id, arguments);
+
+        String result;
+        try {
+            result = writeJson(calculateDemoSum(arguments));
+        } catch (RuntimeException exception) {
+            sink.send(ServerMessage.toolFailed(call.id, call.name, source, "Tool execution failed."));
+            throw exception;
+        }
+        sink.send(ServerMessage.toolResult(call.id, call.name, result, source, false));
+        return result;
+    }
+
     private String callMcpTool(ServerMessageSink sink, McpSyncClient mcp, McpSchema.Tool tool,
                                String callId, JsonNode arguments) throws IOException {
-        if (!arguments.isObject()) throw new IllegalArgumentException("MCP tool arguments must be a JSON object.");
         Map<String, Object> input = objectMapper.convertValue(arguments, new TypeReference<>() {});
-        var result = mcp.callTool(McpSchema.CallToolRequest.builder(tool.name()).arguments(input).build());
-        ObjectNode fullResult = McpAppTools.toJsonObject(objectMapper, result);
-        ObjectNode modelResult = fullResult.deepCopy();
-        modelResult.remove("_meta");
-        String content = writeJson(modelResult);
-        sink.send(ServerMessage.toolResult(callId, tool.name(), content));
+        String mcpCallId = "mcp-" + UUID.randomUUID();
+        sink.send(ServerMessage.mcpStarted(mcpCallId, tool.name(), callId, input));
+        ObjectNode fullResult;
+        String content;
+        boolean failed;
+        try {
+            var result = mcp.callTool(McpSchema.CallToolRequest.builder(tool.name()).arguments(input).build());
+            failed = Boolean.TRUE.equals(result.isError());
+            fullResult = McpAppTools.toJsonObject(objectMapper, result);
+            ObjectNode modelResult = fullResult.deepCopy();
+            modelResult.remove("_meta");
+            content = writeJson(modelResult);
+        } catch (RuntimeException | IOException exception) {
+            sink.send(ServerMessage.mcpResult(mcpCallId, tool.name(), callId, "MCP request failed.", true));
+            sink.send(ServerMessage.toolFailed(callId, tool.name(), "mcp", "MCP request failed."));
+            throw exception;
+        }
+        sink.send(ServerMessage.mcpResult(mcpCallId, tool.name(), callId, content, failed));
+        sink.send(ServerMessage.toolResult(callId, tool.name(), content, "mcp", failed));
 
         String resourceUri = McpAppTools.resourceUri(tool);
-        if (resourceUri != null && !Boolean.TRUE.equals(result.isError())) {
+        if (resourceUri != null && !failed) {
             sink.send(ServerMessage.mcpApp(callId, tool.name(), resourceUri, arguments, fullResult));
         }
         return content;
@@ -574,7 +606,7 @@ public class DeepSeekStreamingChatService {
     }
 
     private void emitToolCalls(ServerMessageSink sink, Map<Integer, StreamingToolCall> streamingToolCalls,
-                               Map<String, McpSchema.Tool> mcpTools) throws IOException {
+                               Map<String, McpSchema.Tool> mcpTools, boolean demo) throws IOException {
         for (StreamingToolCall streamingToolCall : streamingToolCalls.values()) {
             if (streamingToolCall.name == null || streamingToolCall.name.isBlank()
                     || mcpTools.containsKey(streamingToolCall.name)) continue;
@@ -586,7 +618,8 @@ public class DeepSeekStreamingChatService {
                             writeDebugJson(arguments)
                     );
                 }
-                sink.send(ServerMessage.functionCall(streamingToolCall.id, streamingToolCall.name, arguments));
+                String source = demo && DEMO_TOOL.equals(streamingToolCall.name) ? "backend" : "frontend";
+                sink.send(ServerMessage.functionCall(streamingToolCall.id, streamingToolCall.name, arguments, source));
             }
         }
     }
@@ -650,26 +683,37 @@ public class DeepSeekStreamingChatService {
         return value;
     }
 
-    private interface ServerMessageSink {
-        void send(ServerMessage message) throws IOException;
+    private abstract class ServerMessageSink {
+        private final String runId;
+        private final String turnId;
 
-        void complete();
+        private ServerMessageSink(ChatStreamRequest request, String traceId) {
+            runId = request.runId() == null || request.runId().isBlank() ? traceId : request.runId();
+            turnId = request.turnId() == null || request.turnId().isBlank() ? runId : request.turnId();
+        }
 
-        void completeWithError(Exception exception);
+        final void send(ServerMessage message) throws IOException {
+            sendPayload(message.event(), writeJson(objectMapper.valueToTree(message.forRun(runId, turnId))));
+        }
+
+        abstract void sendPayload(String event, String payload) throws IOException;
+
+        abstract void complete();
+
+        abstract void completeWithError(Exception exception);
     }
 
-    private class SseServerMessageSink implements ServerMessageSink {
+    private class SseServerMessageSink extends ServerMessageSink {
         private final SseEmitter emitter;
 
-        private SseServerMessageSink(SseEmitter emitter) {
+        private SseServerMessageSink(SseEmitter emitter, ChatStreamRequest request, String traceId) {
+            super(request, traceId);
             this.emitter = emitter;
         }
 
         @Override
-        public void send(ServerMessage message) throws IOException {
-            emitter.send(SseEmitter.event()
-                    .name(message.event())
-                    .data(writeJson(objectMapper.valueToTree(message))));
+        void sendPayload(String event, String payload) throws IOException {
+            emitter.send(SseEmitter.event().name(event).data(payload));
         }
 
         @Override
@@ -683,18 +727,19 @@ public class DeepSeekStreamingChatService {
         }
     }
 
-    private class WebSocketServerMessageSink implements ServerMessageSink {
+    private class WebSocketServerMessageSink extends ServerMessageSink {
         private final WebSocketSession session;
 
-        private WebSocketServerMessageSink(WebSocketSession session) {
+        private WebSocketServerMessageSink(WebSocketSession session, ChatStreamRequest request, String traceId) {
+            super(request, traceId);
             this.session = session;
         }
 
         @Override
-        public void send(ServerMessage message) throws IOException {
+        void sendPayload(String event, String payload) throws IOException {
             synchronized (session) {
                 if (session.isOpen()) {
-                    session.sendMessage(new TextMessage(writeJson(objectMapper.valueToTree(message))));
+                    session.sendMessage(new TextMessage(payload));
                 }
             }
         }
