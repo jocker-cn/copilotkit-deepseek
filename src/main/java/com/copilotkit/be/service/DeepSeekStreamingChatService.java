@@ -1,5 +1,7 @@
 package com.copilotkit.be.service;
 
+import com.copilotkit.be.command.ChatCommandResolver;
+import com.copilotkit.be.command.SessionSkills;
 import com.copilotkit.be.history.ChatHistoryMessage;
 import com.copilotkit.be.history.ChatHistoryService;
 import com.copilotkit.be.protocol.ChatStreamRequest;
@@ -67,6 +69,8 @@ public class DeepSeekStreamingChatService {
     private String mcpUrl = "";
     private static final String DEMO_TOOL = "demo_calculate_sum";
     private static final int MAX_MODEL_REQUESTS = 3;
+    private final ChatCommandResolver commands = new ChatCommandResolver();
+
     private final AtomicInteger activeStreams = new AtomicInteger();
 
     public DeepSeekStreamingChatService(
@@ -91,11 +95,15 @@ public class DeepSeekStreamingChatService {
     }
 
     public SseEmitter stream(ChatStreamRequest request) {
+        return stream(request, null);
+    }
+
+    public SseEmitter stream(ChatStreamRequest request, SessionSkills skills) {
         SseEmitter emitter = new SseEmitter(0L);
         String traceId = createTraceId();
         log.info("[CopilotTrace] Stream scheduled. traceId={}, transport=sse, threadId={}",
                 traceId, request.threadId());
-        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new SseServerMessageSink(emitter, request, traceId), traceId));
+        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new SseServerMessageSink(emitter, request, traceId), traceId, skills));
         return emitter;
     }
 
@@ -103,10 +111,23 @@ public class DeepSeekStreamingChatService {
         String traceId = createTraceId();
         log.info("[CopilotTrace] Stream scheduled. traceId={}, transport=websocket, sessionId={}, threadId={}",
                 traceId, session.getId(), request.threadId());
-        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new WebSocketServerMessageSink(session, request, traceId), traceId));
+        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new WebSocketServerMessageSink(session, request, traceId), traceId, null));
     }
 
-    private void streamOnCurrentThread(ChatStreamRequest request, ServerMessageSink sink, String traceId) {
+    private void streamOnCurrentThread(ChatStreamRequest request, ServerMessageSink sink, String traceId, SessionSkills skills) {
+        String userInput;
+        try {
+            userInput = commands.resolve(request, skills);
+        } catch (IllegalArgumentException invalid) {
+            try {
+                sink.send(ServerMessage.runStarted());
+                sink.send(ServerMessage.error(invalid.getMessage()));
+                sink.complete();
+            } catch (IOException error) {
+                sink.completeWithError(error);
+            }
+            return;
+        }
         long runStartedAt = System.nanoTime();
         String responseId = "assistant-" + UUID.randomUUID();
         int activeStreamCount = activeStreams.incrementAndGet();
@@ -127,7 +148,7 @@ public class DeepSeekStreamingChatService {
             sink.send(ServerMessage.runStarted());
             log.info("[CopilotTrace] run_started sent. traceId={}, threadId={}", traceId, request.threadId());
 
-            ObjectNode body = createDeepSeekRequest(request, recentMessages);
+            ObjectNode body = createDeepSeekRequest(request, recentMessages, userInput);
             boolean demo = demoToolEnabled && (request.tools() == null || request.tools().isEmpty());
             if (demo) {
                 body.set("tools", createDemoTools());
@@ -267,11 +288,12 @@ public class DeepSeekStreamingChatService {
         }
     }
 
-    private ObjectNode createDeepSeekRequest(ChatStreamRequest request, List<ChatHistoryMessage> recentMessages) {
+    private ObjectNode createDeepSeekRequest(ChatStreamRequest request, List<ChatHistoryMessage> recentMessages,
+                                             String userInput) {
         ObjectNode body = objectMapper.createObjectNode();
         body.put("model", model);
         body.put("stream", true);
-        body.set("messages", createMessages(request, recentMessages));
+        body.set("messages", createMessages(request, recentMessages, userInput));
 
         if (request.tools() != null && !request.tools().isEmpty()) {
             body.set("tools", createTools(request.tools()));
@@ -281,7 +303,8 @@ public class DeepSeekStreamingChatService {
         return body;
     }
 
-    private ArrayNode createMessages(ChatStreamRequest request, List<ChatHistoryMessage> recentMessages) {
+    private ArrayNode createMessages(ChatStreamRequest request, List<ChatHistoryMessage> recentMessages,
+                                     String userInput) {
         ArrayNode messages = objectMapper.createArrayNode();
         messages.add(createMessage("system", SYSTEM_PROMPT));
 
@@ -304,7 +327,7 @@ public class DeepSeekStreamingChatService {
             }
         }
 
-        messages.add(createMessage("user", request.message()));
+        messages.add(createMessage("user", userInput));
         return messages;
     }
 
