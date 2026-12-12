@@ -98,7 +98,7 @@ This endpoint calls the DeepSeek OpenAI-compatible streaming API directly so the
 - `content` -> `streaming_*`
 - `tool_calls` -> `function_call`
 
-It also stores full messages in an in-memory history by `threadId` and sends the recent history with each request.
+It appends full messages to Redis per `threadId` and reads the latest ten messages for each model request.
 
 ```bash
 curl -N -X POST "http://localhost:8080/api/deepseek/chat/stream" \
@@ -163,7 +163,7 @@ Tool calls use:
 
 先在独立的 `mcp-component-server` 项目中运行 `npm run build` 和 `npm start`。启动 BE 时将 `COPILOT_MCP_URL` 设为 `http://127.0.0.1:3001/mcp`。未配置时聊天服务继续使用现有工具。
 
-BE 在 SSE 和 WebSocket 聊天中发现 MCP 工具并在服务端执行。工具结果通过 `tool_result` 发送。工具关联了 UI 资源且执行成功时，还会发送一条自定义事件：
+BE 在 SSE 和 WebSocket 聊天中发现 MCP 工具并在服务端执行。工具结果通过 `tool_result` 发送。内置工作区服务的工具关联了 UI 资源且执行成功时，还会发送一条自定义事件：
 
 ```json
 {
@@ -185,3 +185,26 @@ BE 在 SSE 和 WebSocket 聊天中发现 MCP 工具并在服务端执行。工�
 ```
 
 App 的 HTML 由独立服务的 MCP `resources/read` 提供。
+
+## 工作区目录与会话
+
+运行前配置 `spring.data.redis`，使用现有 Spring Data Redis 与普通 Redis 实例。`copilot.redis.prefix` 默认值为 `copilotkit:v1`。测试和不同部署请分别设置独立前缀。会话和发布记录没有 TTL，Redis 的持久化、备份与逐出策略由部署者配置。模型历史保留原有消息结构，不需要向量索引。当前为单工作区 POC，尚无账号隔离。
+
+前端通过同源 `/api/workspace` 使用这些操作。
+
+| HTTP | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/catalog` | 插件清单、Skill 摘要、MCP 服务及发布工具 |
+| POST | `/plugins`、`/skills`、`/mcp` | 新建传 revision 0，更新传当前版本，冲突返回 409 |
+| GET | `/skills/{id}/versions/{revision}` | 取指定版本与全部文件，文件内容使用 Base64 |
+| PUT / DELETE | `/{kind}/{id}` | 启停传 `{revision, enabled}`，删除带 `?revision=`。kind 为 plugins、skills 或 mcp |
+| POST | `/mcp/test` | 传 `{url}` 测试连接并列出模型可见工具，不调用工具 |
+| GET | `/mcp/{id}/tools?revision=…` | 查询当前服务仍可使用的发布工具 |
+| GET / POST | `/sessions` | 列出或新建会话 |
+| GET / PUT | `/sessions/{id}/messages` | 读取或按版本保存 UI 主历史 |
+| GET | `/sessions/{id}` | 取会话信息 |
+| PUT | `/sessions/{id}/title` | 更新标题 |
+
+用户可在前端添加免认证的 Streamable HTTP 服务。默认支持公网 HTTPS 标准端口，后端启动时还可设置 `COPILOT_MCP_ALLOWED_URLS`，以英文逗号分隔允许连接的完整端点，例如 `http://127.0.0.1:3001/mcp,http://127.0.0.1:3002/mcp`。`copilot.mcp.url` 配置的工作区地址自动获准。请勿在地址中写入密钥、查询串或凭据。生产部署还需结合网络出口策略限制服务访问。
+
+聊天请求中的 `parts` 使用 `pluginId`、`revision`、`commandId` 和 `refId` 确定命令。MCP 工具意图只携带 `args.toolName`，后端校验当前版本与工具范围。显式选择时仅 Agent A 可获得所选工具，Agent B 保留对比回答。只对受信的内置工作区服务发送可交互的 `mcp_app` 事件。旧的浏览器会话 Skill 登记接口已移除。

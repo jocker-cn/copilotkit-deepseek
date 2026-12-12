@@ -1,7 +1,7 @@
 package com.copilotkit.be.service;
 
 import com.copilotkit.be.command.ChatCommandResolver;
-import com.copilotkit.be.command.SessionSkills;
+import org.springframework.dao.DataAccessException;
 import com.copilotkit.be.history.ChatHistoryMessage;
 import com.copilotkit.be.history.ChatHistoryService;
 import com.copilotkit.be.protocol.ChatStreamRequest;
@@ -15,7 +15,6 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.spec.McpSchema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,19 +68,21 @@ public class DeepSeekStreamingChatService {
     private String mcpUrl = "";
     private static final String DEMO_TOOL = "demo_calculate_sum";
     private static final int MAX_MODEL_REQUESTS = 3;
-    private final ChatCommandResolver commands = new ChatCommandResolver();
+    private final ChatCommandResolver commands;
 
     private final AtomicInteger activeStreams = new AtomicInteger();
 
     public DeepSeekStreamingChatService(
             ChatHistoryService chatHistoryService,
             ObjectMapper objectMapper,
+            ChatCommandResolver commands,
             @Value("${spring.ai.deepseek.api-key}") String apiKey,
             @Value("${spring.ai.deepseek.base-url}") String baseUrl,
             @Value("${copilot.debug.enabled:false}") boolean debugEnabled,
             @Value("${spring.ai.deepseek.chat.model}") String model,
             @Value("${copilot.demo-tool.enabled:false}") boolean demoToolEnabled
     ) {
+        this.commands = commands;
         this.chatHistoryService = chatHistoryService;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(20))
@@ -95,15 +96,11 @@ public class DeepSeekStreamingChatService {
     }
 
     public SseEmitter stream(ChatStreamRequest request) {
-        return stream(request, null);
-    }
-
-    public SseEmitter stream(ChatStreamRequest request, SessionSkills skills) {
         SseEmitter emitter = new SseEmitter(0L);
         String traceId = createTraceId();
         log.info("[CopilotTrace] Stream scheduled. traceId={}, transport=sse, threadId={}",
                 traceId, request.threadId());
-        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new SseServerMessageSink(emitter, request, traceId), traceId, skills));
+        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new SseServerMessageSink(emitter, request, traceId), traceId));
         return emitter;
     }
 
@@ -111,17 +108,17 @@ public class DeepSeekStreamingChatService {
         String traceId = createTraceId();
         log.info("[CopilotTrace] Stream scheduled. traceId={}, transport=websocket, sessionId={}, threadId={}",
                 traceId, session.getId(), request.threadId());
-        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new WebSocketServerMessageSink(session, request, traceId), traceId, null));
+        Thread.startVirtualThread(() -> streamOnCurrentThread(request, new WebSocketServerMessageSink(session, request, traceId), traceId));
     }
 
-    private void streamOnCurrentThread(ChatStreamRequest request, ServerMessageSink sink, String traceId, SessionSkills skills) {
-        String userInput;
+    private void streamOnCurrentThread(ChatStreamRequest request, ServerMessageSink sink, String traceId) {
+        ChatCommandResolver.Input userInput;
         try {
-            userInput = commands.resolve(request, skills);
-        } catch (IllegalArgumentException invalid) {
+            userInput = commands.resolve(request);
+        } catch (IllegalArgumentException | DataAccessException invalid) {
             try {
                 sink.send(ServerMessage.runStarted());
-                sink.send(ServerMessage.error(invalid.getMessage()));
+                sink.send(ServerMessage.error(invalid instanceof DataAccessException ? "工作区存储暂时不可用，请稍后重试。" : invalid.getMessage()));
                 sink.complete();
             } catch (IOException error) {
                 sink.completeWithError(error);
@@ -138,7 +135,8 @@ public class DeepSeekStreamingChatService {
         StringBuilder allAnswers = new StringBuilder();
         List<Map<String, Object>> historyCalls = new ArrayList<>();
 
-        try (McpSyncClient mcp = McpAppTools.connect(mcpUrl)) {
+        try (var mcp = new McpToolSession()) {
+            mcp.open(userInput, mcpUrl);
             log.info("[CopilotTrace] Loading chat history. traceId={}, threadId={}", traceId, request.threadId());
             List<ChatHistoryMessage> recentMessages = chatHistoryService.getRecentMessages(request.threadId());
             chatHistoryService.append(request.threadId(), ChatHistoryMessage.user(request.message()));
@@ -148,7 +146,7 @@ public class DeepSeekStreamingChatService {
             sink.send(ServerMessage.runStarted());
             log.info("[CopilotTrace] run_started sent. traceId={}, threadId={}", traceId, request.threadId());
 
-            ObjectNode body = createDeepSeekRequest(request, recentMessages, userInput);
+            ObjectNode body = createDeepSeekRequest(request, recentMessages, userInput.text());
             boolean demo = demoToolEnabled && (request.tools() == null || request.tools().isEmpty());
             if (demo) {
                 body.set("tools", createDemoTools());
@@ -156,7 +154,7 @@ public class DeepSeekStreamingChatService {
                 ((ArrayNode) body.get("messages")).add(createMessage("system",
                         "计算数字之和时使用 demo_calculate_sum 工具，收到工具结果后再回答，不要编造工具结果。"));
             }
-            Map<String, McpSchema.Tool> mcpTools = addMcpTools(body, mcp);
+            var mcpTools = mcp.register(body, objectMapper, !userInput.tools().isEmpty());
             for (int round = 0; round < MAX_MODEL_REQUESTS; round++) {
                 String assistantMessageId = responseId + "-" + round;
                 String reasoningMessageId = assistantMessageId + "-reasoning";
@@ -241,16 +239,15 @@ public class DeepSeekStreamingChatService {
                     assistant.set("tool_calls", calls);
                     messages.add(assistant);
                     for (StreamingToolCall call : streamingToolCalls.values()) {
-                        McpSchema.Tool mcpTool = call.name == null ? null : mcpTools.get(call.name);
+                        McpToolSession.Bound mcpTool = call.name == null ? null : mcpTools.get(call.name);
                         if (mcpTool == null && !demo) continue;
-                        String result = executeServerTool(sink, mcp, mcpTool, call);
+                        String result = executeServerTool(sink, mcpTool, call);
                         ObjectNode tool = createMessage("tool", result);
                         tool.put("tool_call_id", call.id);
                         messages.add(tool);
                     }
                     if (!hasFrontendCalls) continue;
                 }
-                sink.send(ServerMessage.completed());
                 log.info("[CopilotTrace] completed sent. traceId={}, threadId={}, reasoningChars={}, answerChars={}, toolCallCount={}, totalElapsedMs={}",
                         traceId,
                         request.threadId(),
@@ -267,6 +264,7 @@ public class DeepSeekStreamingChatService {
                                 historyCalls
                         )
                 );
+                sink.send(ServerMessage.completed());
                 sink.complete();
                 break;
             }
@@ -274,7 +272,7 @@ public class DeepSeekStreamingChatService {
             log.error("[CopilotTrace] Stream failed. traceId={}, threadId={}, elapsedMs={}",
                     traceId, request.threadId(), elapsedMillis(runStartedAt), exception);
             try {
-                sink.send(ServerMessage.error(exception.getMessage()));
+                sink.send(ServerMessage.error(exception instanceof DataAccessException ? "工作区存储暂时不可用，请稍后重试。" : exception.getMessage()));
                 log.info("[CopilotTrace] error sent. traceId={}, threadId={}", traceId, request.threadId());
             } catch (IOException ignored) {
                 log.warn("[CopilotTrace] Failed to send error to client. traceId={}, threadId={}",
@@ -365,39 +363,7 @@ public class DeepSeekStreamingChatService {
         return tools;
     }
 
-    private Map<String, McpSchema.Tool> addMcpTools(ObjectNode body, McpSyncClient mcp) throws IOException {
-        if (mcp == null) return Map.of();
-
-        List<McpSchema.Tool> discovered;
-        try {
-            discovered = McpAppTools.listModelTools(mcp);
-        } catch (RuntimeException exception) {
-            log.warn("MCP tool discovery failed. Continuing without MCP tools.", exception);
-            return Map.of();
-        }
-
-        ArrayNode tools = body.withArray("tools");
-        Map<String, McpSchema.Tool> registered = new LinkedHashMap<>();
-        for (McpSchema.Tool tool : discovered) {
-            if (tools.valueStream().anyMatch(entry -> tool.name().equals(entry.path("function").path("name").asText()))) {
-                log.warn("Skipping MCP tool with a conflicting name: {}", tool.name());
-                continue;
-            }
-            ObjectNode function = tools.addObject().put("type", "function").putObject("function");
-            function.put("name", tool.name());
-            function.put("description", tool.description());
-            function.set("parameters", McpAppTools.toJsonObject(objectMapper, tool.inputSchema()));
-            registered.put(tool.name(), tool);
-        }
-        if (!registered.isEmpty()) {
-            body.put("tool_choice", "auto");
-        } else if (tools.isEmpty()) {
-            body.remove("tools");
-        }
-        return registered;
-    }
-
-    private String executeServerTool(ServerMessageSink sink, McpSyncClient mcp, McpSchema.Tool mcpTool,
+    private String executeServerTool(ServerMessageSink sink, McpToolSession.Bound mcpTool,
                                      StreamingToolCall call) throws IOException {
         String source = mcpTool == null ? "backend" : "mcp";
         sink.send(ServerMessage.toolStarted(call.id, call.name, source));
@@ -412,7 +378,7 @@ public class DeepSeekStreamingChatService {
             sink.send(ServerMessage.toolFailed(call.id, call.name, source, "Invalid tool arguments."));
             throw exception;
         }
-        if (mcpTool != null) return callMcpTool(sink, mcp, mcpTool, call.id, arguments);
+        if (mcpTool != null) return callMcpTool(sink, mcpTool, call.id, arguments);
 
         String result;
         try {
@@ -425,8 +391,10 @@ public class DeepSeekStreamingChatService {
         return result;
     }
 
-    private String callMcpTool(ServerMessageSink sink, McpSyncClient mcp, McpSchema.Tool tool,
+    private String callMcpTool(ServerMessageSink sink, McpToolSession.Bound bound,
                                String callId, JsonNode arguments) throws IOException {
+        var mcp = bound.client();
+        var tool = bound.tool();
         Map<String, Object> input = objectMapper.convertValue(arguments, new TypeReference<>() {});
         String mcpCallId = "mcp-" + UUID.randomUUID();
         sink.send(ServerMessage.mcpStarted(mcpCallId, tool.name(), callId, input));
@@ -449,7 +417,7 @@ public class DeepSeekStreamingChatService {
         sink.send(ServerMessage.toolResult(callId, tool.name(), content, "mcp", failed));
 
         String resourceUri = McpAppTools.resourceUri(tool);
-        if (resourceUri != null && !failed) {
+        if (bound.builtIn() && resourceUri != null && !failed) {
             sink.send(ServerMessage.mcpApp(callId, tool.name(), resourceUri, arguments, fullResult));
         }
         return content;
@@ -629,7 +597,7 @@ public class DeepSeekStreamingChatService {
     }
 
     private void emitToolCalls(ServerMessageSink sink, Map<Integer, StreamingToolCall> streamingToolCalls,
-                               Map<String, McpSchema.Tool> mcpTools, boolean demo) throws IOException {
+                               Map<String, McpToolSession.Bound> mcpTools, boolean demo) throws IOException {
         for (StreamingToolCall streamingToolCall : streamingToolCalls.values()) {
             if (streamingToolCall.name == null || streamingToolCall.name.isBlank()
                     || mcpTools.containsKey(streamingToolCall.name)) continue;

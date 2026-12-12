@@ -12,13 +12,19 @@ spring:
       base-url: https://api.deepseek.com
       chat:
         model: deepseek-flash
-
+  data:
+    redis:
+      repositories:
+        enabled: false
+      host: 182.254.228.202
+      port: 46379
+      database: 0
 copilot:
   mcp:
     url: http://127.0.0.1:3001/mcp
 
   debug:
-    enabled: false
+    enabled: true
   websocket:
     max-text-message-buffer-size: 262144
     allowed-origins:

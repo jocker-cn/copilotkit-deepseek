@@ -1,0 +1,97 @@
+[
+  {
+    "id": "research",
+    "name": "投研助手",
+    "revision": 7,
+    "icon": "研",
+    "description": "检查风险、对比示例基金或咨询投研分析师。",
+    "resources": {
+      "risk": {
+        "type": "skill",
+        "target": "risk-check",
+        "revision": 3
+      },
+      "funds": {
+        "type": "fund.directory",
+        "target": "fund-catalog"
+      },
+      "quotes": {
+        "type": "mcp",
+        "target": "quote-service"
+      },
+      "analyst": {
+        "type": "agent",
+        "target": "research-analyst",
+        "revision": 2
+      }
+    },
+    "commands": [
+      {
+        "id": "check",
+        "name": "风险检查",
+        "description": "按风险清单检查问题",
+        "aliases": [
+          "risk"
+        ],
+        "icon": "✓",
+        "resource": "risk",
+        "select": "reference",
+        "submit": "reference"
+      },
+      {
+        "id": "screen",
+        "name": "基金筛选",
+        "description": "选择一只或多只示例基金",
+        "aliases": [
+          "fund"
+        ],
+        "icon": "筛",
+        "resource": "funds",
+        "select": "picker",
+        "editable": true,
+        "submit": "prepare"
+      },
+      {
+        "id": "ask",
+        "name": "投研分析师",
+        "description": "使用投研分析视角回答",
+        "aliases": [
+          "analyst"
+        ],
+        "icon": "研",
+        "resource": "analyst",
+        "select": "reference",
+        "submit": "reference",
+        "exclusiveGroup": "agent"
+      }
+    ]
+  },
+  {
+    "id": "services",
+    "name": "工作区服务",
+    "description": "从已连接的 MCP 服务选择工具。",
+    "revision": 2,
+    "icon": "服",
+    "resources": {
+      "tools": {
+        "type": "mcp",
+        "target": "workspace-tools",
+        "revision": 1
+      }
+    },
+    "commands": [
+      {
+        "id": "choose",
+        "name": "选择服务工具",
+        "description": "选择工具，发送时向模型提供调用能力",
+        "aliases": [
+          "mcp"
+        ],
+        "resource": "tools",
+        "select": "picker",
+        "submit": "prepare",
+        "editable": true
+      }
+    ]
+  }
+]
