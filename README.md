@@ -7,12 +7,13 @@ Spring Boot backend for the CopilotKit UI socket adapter.
 - Java 21
 - Spring Boot 4.1.x
 - Spring AI 2.0.x
-- DeepSeek OpenAI-compatible API
+- DeepSeek and OpenAI Chat Completions
 - WebSocket endpoint: `/ws/copilot`
 
 ## Configuration
 
-Edit `src/main/resources/application.yml`:
+Choose the provider in `src/main/resources/application.yml` and restart the backend.
+The relevant settings are shown below.
 
 ```yaml
 spring:
@@ -20,15 +21,25 @@ spring:
     name: copilotkit-be
   ai:
     model:
-      chat: deepseek
+      chat: deepseek # deepseek or openai
     deepseek:
-      api-key: your_deepseek_api_key
+      api-key: ""
       base-url: https://api.deepseek.com
       chat:
-        model: deepseek-v4-flash
+        model: deepseek-flash
+    openai:
+      api-key: ""
+      base-url: https://api.openai.com/v1
+      chat:
+        model: gpt-5.4
 ```
 
-The default model is `deepseek-v4-flash`. Change `spring.ai.deepseek.chat.model` to `deepseek-v4-pro` when needed.
+Set the selected provider's API key in your local configuration. Keep real keys out of Git.
+To use GPT, set `spring.ai.model.chat` to `openai`. To select a different GPT model, edit
+`spring.ai.openai.chat.model`. The base URL should omit the trailing `/chat/completions`.
+
+The same selection applies to Spring AI chat, tool tests, SSE and WebSocket streaming.
+The existing `/api/deepseek/*` paths work with both providers for frontend compatibility.
 
 ## Debug logging
 
@@ -44,12 +55,12 @@ When enabled, the backend logs:
 
 - the raw WebSocket request payload from the UI;
 - the parsed UI request used to build the LLM request;
-- the final DeepSeek request payload;
+- the final model request payload;
 - raw and parsed tool call arguments returned by the LLM.
 
 ## Model smoke test
 
-Before connecting the WebSocket flow, test DeepSeek with:
+Before connecting the WebSocket flow, test the selected provider with:
 
 ```http
 POST http://localhost:8080/api/deepseek/chat
@@ -70,7 +81,7 @@ curl -X POST "http://localhost:8080/api/deepseek/chat" \
 
 ## Tool call smoke test
 
-This endpoint uses Spring AI `@Tool` declarations to send tool definitions to DeepSeek, disables automatic tool execution, and returns the model-requested tool calls.
+This endpoint uses Spring AI `@Tool` declarations to send tool definitions to the selected model, disables automatic tool execution, and returns the model-requested tool calls.
 
 ```bash
 curl -X POST "http://localhost:8080/api/deepseek/tool-call" \
@@ -88,11 +99,11 @@ The streaming service includes an opt-in `demo_calculate_sum(numbers)` tool. Ena
 mvn spring-boot:run "-Dspring-boot.run.arguments=--copilot.demo-tool.enabled=true"
 ```
 
-It is off by default and is registered only when the request supplies no frontend UI tools. Ask the model to use `demo_calculate_sum` to add a few numbers. The backend executes the sum with BigDecimal, emits a `tool_result` with the original call ID and complete JSON (`tool`, `numbers`, `count`, `sum`), and passes the assistant tool call, reasoning and matching tool result back to the model before the final streamed answer. There is one terminal `completed` per whole run and at most three model requests; invalid arguments, unsupported demo tools, premature stream closure and the request limit end with an error.
+It is off by default and is registered only when the request supplies no frontend UI tools. Ask the model to use `demo_calculate_sum` to add a few numbers. The backend executes the sum with BigDecimal, emits a `tool_result` with the original call ID and complete JSON (`tool`, `numbers`, `count`, `sum`), and passes the assistant tool call, reasoning (DeepSeek only) and matching tool result back to the model before the final streamed answer. There is one terminal `completed` per whole run and at most three model requests; invalid arguments, unsupported demo tools, premature stream closure and the request limit end with an error.
 
 The existing frontend-tool path and independent tool-call test endpoint retain their original execution semantics. This is a small local demonstration, not an MCP executor. In `/extension-poc`, the optional “查看响应过程” action opens the independently recorded run after it finishes; earlier events remain inspectable even if intermediate messages are filtered from the chat.
 
-This endpoint calls the DeepSeek OpenAI-compatible streaming API directly so the server can split:
+This endpoint calls the Chat Completions streaming API of the selected provider directly so the server can split:
 
 - `reasoning_content` -> `thinking_*`
 - `content` -> `streaming_*`

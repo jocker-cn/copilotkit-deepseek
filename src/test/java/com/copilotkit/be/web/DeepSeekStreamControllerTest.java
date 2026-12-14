@@ -1,7 +1,7 @@
 package com.copilotkit.be.web;
 
 import com.copilotkit.be.protocol.ChatStreamRequest;
-import com.copilotkit.be.service.DeepSeekStreamingChatService;
+import com.copilotkit.be.service.StreamingChatService;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.MediaType;
@@ -23,7 +23,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class DeepSeekStreamControllerTest {
     @Test
     void acceptsChatStreamRequestAndStreamsNamedSseFrames() throws Exception {
-        var service = mock(DeepSeekStreamingChatService.class);
+        var service = mock(StreamingChatService.class);
         var emitter = new SseEmitter();
         emitter.send(SseEmitter.event().name("tool_started").data("""
                 {"event":"tool_started","runId":"run-a","message":{"id":"tool-a"}}

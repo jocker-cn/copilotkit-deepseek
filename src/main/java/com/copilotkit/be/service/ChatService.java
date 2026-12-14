@@ -4,11 +4,11 @@ import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Service;
 
 @Service
-public class DeepSeekChatService {
+public class ChatService {
 
     private final ChatClient chatClient;
 
-    public DeepSeekChatService(ChatClient.Builder chatClientBuilder) {
+    public ChatService(ChatClient.Builder chatClientBuilder) {
         this.chatClient = chatClientBuilder.build();
     }
 

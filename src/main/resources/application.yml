@@ -6,12 +6,24 @@ spring:
     name: copilotkit-be
   ai:
     model:
-      chat: deepseek
+      chat: deepseek # deepseek 或 openai，修改后重启
+      # 只启用聊天，避免加载未使用的 OpenAI 服务
+      embedding: none
+      image: none
+      moderation: none
+      audio:
+        speech: none
+        transcription: none
     deepseek:
       api-key:
       base-url: https://api.deepseek.com
       chat:
         model: deepseek-flash
+    openai:
+      api-key: ""
+      base-url: https://api.openai.com/v1
+      chat:
+        model: gpt-5.4
   data:
     redis:
       repositories:

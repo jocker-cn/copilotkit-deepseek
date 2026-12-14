@@ -20,13 +20,13 @@ import org.springframework.stereotype.Service;
 import java.util.List;
 
 @Service
-public class DeepSeekToolCallTestService {
+public class ToolCallTestService {
 
     private final ChatClient chatClient;
     private final ObjectMapper objectMapper;
     private final ReleaseUiToolDeclarations releaseUiToolDeclarations;
 
-    public DeepSeekToolCallTestService(
+    public ToolCallTestService(
             ChatClient.Builder chatClientBuilder,
             ObjectMapper objectMapper
     ) {
@@ -99,7 +99,7 @@ public class DeepSeekToolCallTestService {
         try {
             return objectMapper.writeValueAsString(jsonNode);
         } catch (JsonProcessingException exception) {
-            throw new IllegalStateException("Failed to serialize DeepSeek tool call request.", exception);
+            throw new IllegalStateException("Failed to serialize tool call request.", exception);
         }
     }
 
@@ -107,7 +107,7 @@ public class DeepSeekToolCallTestService {
         try {
             return objectMapper.readTree(json);
         } catch (JsonProcessingException exception) {
-            throw new IllegalStateException("Failed to parse DeepSeek tool call response.", exception);
+            throw new IllegalStateException("Failed to parse tool call response.", exception);
         }
     }
 

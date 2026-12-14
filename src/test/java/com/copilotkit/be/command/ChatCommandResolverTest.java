@@ -2,7 +2,7 @@ package com.copilotkit.be.command;
 
 import com.copilotkit.be.history.ChatHistoryService;
 import com.copilotkit.be.protocol.ChatStreamRequest;
-import com.copilotkit.be.service.DeepSeekStreamingChatService;
+import com.copilotkit.be.service.StreamingChatService;
 import com.copilotkit.be.web.DeepSeekStreamController;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -122,7 +122,7 @@ class ChatCommandResolverTest {
         server.start();
         try {
             var history = mock(ChatHistoryService.class);
-            var service = new DeepSeekStreamingChatService(history, mapper, resolver, "test",
+            var service = new StreamingChatService(history, mapper, resolver, "deepseek", "test",
                     "http://127.0.0.1:" + server.getAddress().getPort(), false, "test", false);
             var mvc = MockMvcBuilders.standaloneSetup(new DeepSeekStreamController(service)).build();
             var requests = List.of(INPUT.replace("F03", "invalid"), INPUT, INPUT);

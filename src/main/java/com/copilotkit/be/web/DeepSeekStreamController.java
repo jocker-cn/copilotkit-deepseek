@@ -1,7 +1,7 @@
 package com.copilotkit.be.web;
 
 import com.copilotkit.be.protocol.ChatStreamRequest;
-import com.copilotkit.be.service.DeepSeekStreamingChatService;
+import com.copilotkit.be.service.StreamingChatService;
 import jakarta.validation.Valid;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -14,9 +14,9 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @RequestMapping("/api/deepseek")
 public class DeepSeekStreamController {
 
-    private final DeepSeekStreamingChatService streamingChatService;
+    private final StreamingChatService streamingChatService;
 
-    public DeepSeekStreamController(DeepSeekStreamingChatService streamingChatService) {
+    public DeepSeekStreamController(StreamingChatService streamingChatService) {
         this.streamingChatService = streamingChatService;
     }
 

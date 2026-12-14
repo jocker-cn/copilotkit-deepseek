@@ -5,7 +5,7 @@ import com.copilotkit.be.protocol.AgUiRunMapper;
 import com.copilotkit.be.protocol.ChatStreamRequest;
 import com.copilotkit.be.protocol.ClientRunRequest;
 import com.copilotkit.be.protocol.ServerMessage;
-import com.copilotkit.be.service.DeepSeekStreamingChatService;
+import com.copilotkit.be.service.StreamingChatService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,14 +22,14 @@ public class CopilotSocketHandler extends TextWebSocketHandler {
     private static final Logger log = LoggerFactory.getLogger(CopilotSocketHandler.class);
 
     private final AgUiRunMapper agUiRunMapper;
-    private final DeepSeekStreamingChatService chatService;
+    private final StreamingChatService chatService;
     private final boolean debugEnabled;
     private final ObjectMapper objectMapper;
     private final CopilotWebSocketProperties websocketProperties;
 
     public CopilotSocketHandler(
             AgUiRunMapper agUiRunMapper,
-            DeepSeekStreamingChatService chatService,
+            StreamingChatService chatService,
             @Value("${copilot.debug.enabled:false}") boolean debugEnabled,
             ObjectMapper objectMapper,
             CopilotWebSocketProperties websocketProperties

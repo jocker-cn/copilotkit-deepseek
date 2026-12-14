@@ -20,6 +20,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.util.Assert;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
@@ -43,9 +44,9 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @Service
-public class DeepSeekStreamingChatService {
+public class StreamingChatService {
 
-    private static final Logger log = LoggerFactory.getLogger(DeepSeekStreamingChatService.class);
+    private static final Logger log = LoggerFactory.getLogger(StreamingChatService.class);
 
     private static final String SYSTEM_PROMPT = """
             你是一个全面的能手。
@@ -59,6 +60,7 @@ public class DeepSeekStreamingChatService {
     private final ChatHistoryService chatHistoryService;
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
+    private final boolean deepSeek;
     private final String apiKey;
     private final String baseUrl;
     private final boolean debugEnabled;
@@ -72,16 +74,19 @@ public class DeepSeekStreamingChatService {
 
     private final AtomicInteger activeStreams = new AtomicInteger();
 
-    public DeepSeekStreamingChatService(
+    public StreamingChatService(
             ChatHistoryService chatHistoryService,
             ObjectMapper objectMapper,
             ChatCommandResolver commands,
-            @Value("${spring.ai.deepseek.api-key}") String apiKey,
-            @Value("${spring.ai.deepseek.base-url}") String baseUrl,
+            @Value("${spring.ai.model.chat}") String provider,
+            @Value("${spring.ai.${spring.ai.model.chat}.api-key:}") String apiKey,
+            @Value("${spring.ai.${spring.ai.model.chat}.base-url}") String baseUrl,
             @Value("${copilot.debug.enabled:false}") boolean debugEnabled,
-            @Value("${spring.ai.deepseek.chat.model}") String model,
+            @Value("${spring.ai.${spring.ai.model.chat}.chat.model}") String model,
             @Value("${copilot.demo-tool.enabled:false}") boolean demoToolEnabled
     ) {
+        Assert.hasText(apiKey, "spring.ai." + provider + ".api-key must be configured");
+        this.deepSeek = "deepseek".equals(provider);
         this.commands = commands;
         this.chatHistoryService = chatHistoryService;
         this.httpClient = HttpClient.newBuilder()
@@ -146,7 +151,7 @@ public class DeepSeekStreamingChatService {
             sink.send(ServerMessage.runStarted());
             log.info("[CopilotTrace] run_started sent. traceId={}, threadId={}", traceId, request.threadId());
 
-            ObjectNode body = createDeepSeekRequest(request, recentMessages, userInput.text());
+            ObjectNode body = createChatRequest(request, recentMessages, userInput.text());
             boolean demo = demoToolEnabled && (request.tools() == null || request.tools().isEmpty());
             if (demo) {
                 body.set("tools", createDemoTools());
@@ -219,7 +224,9 @@ public class DeepSeekStreamingChatService {
                     }
                     ArrayNode messages = (ArrayNode) body.get("messages");
                     ObjectNode assistant = createMessage("assistant", assistantContent.toString());
-                    assistant.put("reasoning_content", reasoningContent.toString());
+                    if (deepSeek) {
+                        assistant.put("reasoning_content", reasoningContent.toString());
+                    }
                     ArrayNode calls = objectMapper.createArrayNode();
                     for (StreamingToolCall call : streamingToolCalls.values()) {
                         if (!demo && (call.name == null || !mcpTools.containsKey(call.name))) continue;
@@ -286,7 +293,7 @@ public class DeepSeekStreamingChatService {
         }
     }
 
-    private ObjectNode createDeepSeekRequest(ChatStreamRequest request, List<ChatHistoryMessage> recentMessages,
+    private ObjectNode createChatRequest(ChatStreamRequest request, List<ChatHistoryMessage> recentMessages,
                                              String userInput) {
         ObjectNode body = objectMapper.createObjectNode();
         body.put("model", model);
@@ -317,7 +324,7 @@ public class DeepSeekStreamingChatService {
                 String assistantHistory = buildAssistantHistoryContent(historyMessage);
                 if (!assistantHistory.isBlank()) {
                     ObjectNode assistant = createMessage("assistant", assistantHistory);
-                    if (demoToolEnabled && historyMessage.reasoningContent() != null) {
+                    if (deepSeek && demoToolEnabled && historyMessage.reasoningContent() != null) {
                         assistant.put("reasoning_content", historyMessage.reasoningContent());
                     }
                     messages.add(assistant);

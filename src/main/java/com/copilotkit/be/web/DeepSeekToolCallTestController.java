@@ -1,7 +1,7 @@
 package com.copilotkit.be.web;
 
 import com.copilotkit.be.protocol.ToolCallTestRequest;
-import com.copilotkit.be.service.DeepSeekToolCallTestService;
+import com.copilotkit.be.service.ToolCallTestService;
 import jakarta.validation.Valid;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -13,9 +13,9 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/deepseek")
 public class DeepSeekToolCallTestController {
 
-    private final DeepSeekToolCallTestService toolCallTestService;
+    private final ToolCallTestService toolCallTestService;
 
-    public DeepSeekToolCallTestController(DeepSeekToolCallTestService toolCallTestService) {
+    public DeepSeekToolCallTestController(ToolCallTestService toolCallTestService) {
         this.toolCallTestService = toolCallTestService;
     }
 

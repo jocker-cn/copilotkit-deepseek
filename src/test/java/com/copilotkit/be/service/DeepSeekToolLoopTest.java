@@ -90,6 +90,16 @@ class DeepSeekToolLoopTest {
     }
 
     @Test
+    void omitsDeepSeekReasoningWhenReturningToolResultsToOpenAi() throws Exception {
+        var run = run(true, List.of(toolRound("call-1", "[1,2]"), answerRound("3")), null, "openai");
+        assertEquals(2, run.requests.size());
+        var messages = run.requests.getLast().path("messages");
+        assertFalse(messages.get(messages.size() - 2).has("reasoning_content"));
+        assertEquals("call-1", messages.get(messages.size() - 1).path("tool_call_id").asText());
+        assertEquals(1, count(run, "completed"));
+    }
+
+    @Test
     void preservesMultipleSameNameCallsAndSeparateThinkingSegmentsInOneRun() throws Exception {
         var run = run(true, List.of(toolRound("one", "[1,2]"), toolRound("two", "[3,4]"), answerRound("3 and 7")));
         assertEquals(3, run.requests.size());
@@ -172,6 +182,10 @@ class DeepSeekToolLoopTest {
     }
 
     private Execution run(boolean enabled, List<String> responses, Boolean mcpError) throws Exception {
+        return run(enabled, responses, mcpError, "deepseek");
+    }
+
+    private Execution run(boolean enabled, List<String> responses, Boolean mcpError, String provider) throws Exception {
         var requests = new CopyOnWriteArrayList<JsonNode>();
         var messages = new CopyOnWriteArrayList<ServerMessage>();
         var requestIndex = new AtomicInteger();
@@ -231,7 +245,7 @@ class DeepSeekToolLoopTest {
             if (Boolean.TRUE.equals(message.isCompleted())) terminal.countDown();
             return null;
         }).when(session).sendMessage(any(TextMessage.class));
-        var service = new DeepSeekStreamingChatService(mock(ChatHistoryService.class), mapper, new ChatCommandResolver(mock(WorkspaceCatalog.class)), "test-key",
+        var service = new StreamingChatService(mock(ChatHistoryService.class), mapper, new ChatCommandResolver(mock(WorkspaceCatalog.class)), provider, "test-key",
                 "http://127.0.0.1:" + server.getAddress().getPort(), false, "test-model", enabled);
         if (mcpError != null) {
             ReflectionTestUtils.setField(service, "mcpUrl", "http://127.0.0.1:" + server.getAddress().getPort() + "/mcp");
